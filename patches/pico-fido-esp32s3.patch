@@ -129,3 +129,39 @@ index 100e07a..24fe71c 100644
  #define MAX_FRAGMENT_LENGTH       (MAX_MSG_SIZE - 64)
  #define MAX_LARGE_BLOB_SIZE       2048
  #define MAX_RPIDS_MINPIN_LENGTH   120
+diff --git a/src/fido/otp.c b/src/fido/otp.c
+index 8a8a9ec..7d4d2d2 100644
+--- a/src/fido/otp.c
++++ b/src/fido/otp.c
+@@ -570,9 +570,31 @@ static int otp_button_pressed(uint8_t slot) {
+     return 0;
+ }
+ 
++// Whether pressing twice would type something (slot 2 holds a typing config, not challenge-response).
++static bool otp_slot2_types(void) {
++    init_otp();
++    if (!cap_supported(CAP_OTP)) {
++        return false;
++    }
++    bool present = false;
++    if (otp_slot_has_data_status(EF_OTP_SLOT2, &present) != PICOKEYS_OK || !present) {
++        return false;
++    }
++    uint8_t data[OTP_SLOT_PLAIN_MAX] = { 0 };
++    uint16_t data_len = 0;
++    if (otp_slot_load(EF_OTP_SLOT2, data, &data_len) != PICOKEYS_OK) {
++        return true;        // unsure: keep the double-press window
++    }
++    otp_config_t *otp_config = (otp_config_t *) data;
++    bool chal = (otp_config->cfg_flags & CHAL_YUBICO) && (otp_config->tkt_flags & CHAL_RESP);
++    mbedtls_platform_zeroize(data, sizeof(data));
++    return !chal;
++}
++
+ INITIALIZER( otp_ctor ) {
+     register_app(otp_select, otp_aid);
+     button_pressed_cb = otp_button_pressed;
++    button_multi_press_cb = otp_slot2_types;
+     hid_set_report_cb = otp_hid_set_report_cb;
+     hid_get_report_cb = otp_hid_get_report_cb;
+ }

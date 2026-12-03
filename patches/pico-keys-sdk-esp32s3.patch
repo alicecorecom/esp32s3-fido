@@ -75,10 +75,10 @@ index 365212e..0667756 100644
      ${CMAKE_CURRENT_LIST_DIR}/src/signal.c
      ${CMAKE_CURRENT_LIST_DIR}/src/vault.c
 diff --git a/src/button.c b/src/button.c
-index 96cf21a..dfa3920 100644
+index 96cf21a..cda2cdc 100644
 --- a/src/button.c
 +++ b/src/button.c
-@@ -53,10 +53,44 @@ volatile bool force_button_wait = false;
+@@ -53,10 +53,52 @@ volatile bool force_button_wait = false;
  
  #if !defined(ENABLE_EMULATION)
  #ifdef ESP_PLATFORM
@@ -112,6 +112,14 @@ index 96cf21a..dfa3920 100644
      return boot_state == 0;
  }
 +
++/* OTP slots type on BOOT alone. With the touch pad OR-ed in, a pad that reads
++ * as touched (hand on the wire, a stuck level) held the press open until the
++ * 30 s recalibration in touch_button.c released it, so the slot typed late,
++ * and that release could even type on its own. */
++static bool picok_board_slot_button_read(void) {
++    return gpio_get_level(BOOT_PIN) == 0;
++}
++
 +static void picok_board_button_disarm_if_held(void) {
 +#if ESP32S3_FIDO_TOUCH_CHAN >= 0
 +    touch_button_start(ESP32S3_FIDO_TOUCH_CHAN);
@@ -123,7 +131,25 @@ index 96cf21a..dfa3920 100644
  #elif defined(PICO_PLATFORM)
  static bool __no_inline_not_in_flash_func(picok_get_bootsel_button)(void) {
      const uint CS_PIN_INDEX = 1;
-@@ -129,6 +163,9 @@ void button_wait_start_timeout(uint32_t timeout_seconds) {
+@@ -100,9 +142,17 @@ static bool picok_board_button_read(void) {
+     return true; // always unpressed
+ }
+ #endif
++#if !defined(ESP_PLATFORM)
++#define picok_board_slot_button_read picok_board_button_read
++#endif
+ static bool button_pressed_state = false;
+ static uint32_t button_pressed_time = 0;
+ static uint8_t button_press = 0;
++// How long to wait after a release for another press (1 press = slot 1, 2 = slot 2).
++// Upstream waits 1 s; 400 ms still catches a quick double press on BOOT.
++#define BUTTON_MULTI_PRESS_MS 400
++static uint32_t button_multi_press_ms = BUTTON_MULTI_PRESS_MS;
++bool (*button_multi_press_cb)(void) = NULL;
+ static bool button_hold_state = false;
+ static uint32_t button_hold_started = 0;
+ static uint32_t button_last_poll = 0;
+@@ -129,6 +179,9 @@ void button_wait_start_timeout(uint32_t timeout_seconds) {
      signal_emit_param(SIGNAL_USER_PRESENCE_REQUEST, &data);
      cancel_button = false;
      async_button_wait = true;
@@ -133,7 +159,7 @@ index 96cf21a..dfa3920 100644
      async_button_pressed = picok_board_button_read();
      async_button_started = board_millis();
      async_button_timeout = button_timeout;
-@@ -162,6 +199,11 @@ void button_wait_poll(void) {
+@@ -162,6 +215,11 @@ void button_wait_poll(void) {
      async_button_wait = false;
      req_button_pending = false;
      led_set_mode(async_button_led_mode);
@@ -145,7 +171,7 @@ index 96cf21a..dfa3920 100644
      uint32_t flag = 0;
      if (result == BUTTON_EV_PRESSED) {
          flag = EV_BUTTON_PRESSED;
-@@ -191,7 +233,15 @@ uint32_t button_timeout_seconds(void) {
+@@ -191,7 +249,15 @@ uint32_t button_timeout_seconds(void) {
         it will not be possible to indicate button press unless it
         is commissioned. */
  #ifndef ENABLE_EMULATION
@@ -161,6 +187,47 @@ index 96cf21a..dfa3920 100644
  #else
      return 0;
  #endif
+@@ -228,16 +294,22 @@ void button_task(void) {
+         }
+         button_hold_state = current_button_state;
+         if (button_pressed_cb) {
+-            if (current_button_state != button_pressed_state) {
+-                if (current_button_state == false) { // unpressed
+-                    if (button_pressed_time == 0 || button_pressed_time + 1000 > now) {
++            bool slot_button_state = picok_board_slot_button_read();
++            if (slot_button_state != button_pressed_state) {
++                if (slot_button_state == false) { // unpressed
++                    if (button_pressed_time == 0 || button_pressed_time + button_multi_press_ms > now) {
+                         button_press++;
+                     }
++                    if (button_press == 1) {
++                        // nothing to wait for when a second press would do nothing: fire on release
++                        button_multi_press_ms = (button_multi_press_cb == NULL || button_multi_press_cb()) ?
++                                                BUTTON_MULTI_PRESS_MS : 0;
++                    }
+                     button_pressed_time = now;
+                 }
+-                button_pressed_state = current_button_state;
++                button_pressed_state = slot_button_state;
+             }
+-            if (button_pressed_time > 0 && button_press > 0 && button_pressed_time + 1000 < now && button_pressed_state == false) {
++            if (button_pressed_time > 0 && button_press > 0 && button_pressed_time + button_multi_press_ms < now && button_pressed_state == false) {
+                 if (button_pressed_cb != NULL) {
+                     (*button_pressed_cb)(button_press);
+                 }
+diff --git a/src/button.h b/src/button.h
+index f7ca1c9..0e036f5 100644
+--- a/src/button.h
++++ b/src/button.h
+@@ -43,6 +43,8 @@ extern uint32_t button_timeout_seconds(void);
+ extern void button_wait_start_timeout(uint32_t timeout_seconds);
+ 
+ extern int (*button_pressed_cb)(uint8_t);
++// Returns whether a second press could do something; false makes a single press fire on release.
++extern bool (*button_multi_press_cb)(void);
+ 
+ extern bool is_req_button_pending(void);
+ 
 diff --git a/src/fs/low_flash.c b/src/fs/low_flash.c
 index 5ac7185..4e5c794 100644
 --- a/src/fs/low_flash.c
